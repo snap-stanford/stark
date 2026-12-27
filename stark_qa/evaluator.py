@@ -17,6 +17,40 @@ class Evaluator:
         """
         self.candidate_ids = candidate_ids
         self.device = device
+        # IDs can be sparse. Keep one row per candidate, restoring input
+        # order (including duplicates) only if necessary for ranking ties.
+        candidates = torch.as_tensor(candidate_ids, dtype=torch.long)
+        if torch.all(candidates[1:] > candidates[:-1]):
+            self._ids = candidates
+            self._restore = None
+        else:
+            self._ids, self._restore = torch.unique(candidates, sorted=True, return_inverse=True)
+
+    def _rows(self, ids):
+        """Find compact rows, ignoring nodes outside the candidate set."""
+        rows = torch.searchsorted(self._ids, ids.contiguous())
+        rows.clamp_(max=len(self._ids) - 1)
+        valid = self._ids[rows] == ids
+        return rows[valid], valid
+
+    def _prepare(self, pred_ids, pred, answer_ids):
+        """Align scores and relevance labels without allocating up to max ID."""
+        pred_ids = torch.as_tensor(pred_ids, dtype=torch.long)
+        if torch.equal(pred_ids, self._ids):
+            # VSS already returns the full score matrix in candidate order.
+            scores = pred
+        else:
+            rows, valid = self._rows(pred_ids)
+            scores = (pred.min() - 1).expand(len(self._ids), pred.shape[1]).clone()
+            scores[rows] = pred[valid]
+
+        labels = torch.zeros(scores.shape, dtype=torch.bool)
+        for i, answers in enumerate(answer_ids):
+            rows, _ = self._rows(answers.view(-1))
+            labels[rows, i] = True
+        if self._restore is not None:
+            scores, labels = scores[self._restore], labels[self._restore]
+        return scores.t(), labels.t()
 
     def __call__(self, 
                  pred_dict: Dict[int, float], 
@@ -55,17 +89,8 @@ class Evaluator:
         # Convert prediction dictionary to tensor
         pred_ids = torch.LongTensor(list(pred_dict.keys())).view(-1)
         pred = torch.FloatTensor(list(pred_dict.values())).view(-1)
-        answer_ids = answer_ids.view(-1)
-
-        # Initialize all predictions to a very low value
-        all_pred = torch.ones(max(self.candidate_ids) + 1, dtype=torch.float) * (min(pred) - 1)
-        all_pred[pred_ids] = pred
-        all_pred = all_pred[self.candidate_ids]
-
-        # Initialize ground truth boolean tensor
-        bool_gd = torch.zeros(max(self.candidate_ids) + 1, dtype=torch.bool)
-        bool_gd[answer_ids] = True
-        bool_gd = bool_gd[self.candidate_ids]
+        scores, labels = self._prepare(pred_ids, pred.view(-1, 1), [answer_ids])
+        all_pred, bool_gd = scores[0], labels[0]
 
         # Compute evaluation metrics
         eval_metrics = {}
@@ -95,13 +120,9 @@ class Evaluator:
                        answer_ids: List[Any], 
                        metrics: List[str] = ['mrr', 'hit@3', 'recall@20']) -> Dict[str, float]:
 
-        all_pred = torch.ones((max(self.candidate_ids) + 1, pred.shape[1]), dtype=torch.float) * (pred.min() - 1)
-        all_pred[pred_ids, :] = pred
-        all_pred = all_pred[self.candidate_ids].t().to(self.device)
-
-        bool_gd = torch.zeros((max(self.candidate_ids) + 1, pred.shape[1]), dtype=torch.bool)
-        bool_gd[torch.concat(answer_ids), torch.repeat_interleave(torch.arange(len(answer_ids)), torch.tensor(list(map(len, answer_ids))))] = True
-        bool_gd = bool_gd[self.candidate_ids].t().to(self.device)
+        all_pred, bool_gd = self._prepare(pred_ids, pred, answer_ids)
+        all_pred = all_pred.to(self.device)
+        bool_gd = bool_gd.to(self.device)
 
         results = []
         for i in range(len(answer_ids)):
