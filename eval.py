@@ -3,7 +3,6 @@ import json
 import os
 import os.path as osp
 
-import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
@@ -57,6 +56,11 @@ def parse_args():
     parser.add_argument("--hybrid_bm25_topk", type=int, default=100, help='Number of BM25 candidates.')
 
     return parser.parse_args()
+
+
+def split_metrics(results, split_indices, metrics):
+    # Pending indices schedule model calls. Aggregation includes cached rows too.
+    return results.loc[results["idx"].isin(split_indices), metrics].mean().to_dict()
 
 
 if __name__ == "__main__":
@@ -115,19 +119,18 @@ if __name__ == "__main__":
     ]
     eval_csv = pd.DataFrame(columns=["idx", "query_id", "pred_rank"] + eval_metrics)
 
-    existing_idx = []
     if osp.exists(eval_csv_path):
-        eval_csv = pd.read_csv(eval_csv_path)
-        existing_idx = eval_csv["idx"].tolist()
+        # A partial row is not a completed prediction. Count each query once.
+        eval_csv = pd.read_csv(eval_csv_path).dropna(subset=["idx"] + eval_metrics)
+        eval_csv = eval_csv.drop_duplicates(subset="idx", keep="last")
 
     all_indices = split_idx[args.split].tolist()
-    indices = list(set(all_indices) - set(existing_idx))
-    
+    completed = set(eval_csv["idx"])
+    indices = [idx for idx in all_indices if idx not in completed]
+
     if args.batch_size > 0 and args.model == 'VSS':
-        for batch_idx in tqdm(range(0, len(indices), args.batch_size or len(indices))):
-            batch_indices = [idx for idx in indices[batch_idx : min(batch_idx + args.batch_size, len(indices))] if idx not in existing_idx]
-            if len(batch_indices) == 0:
-                continue
+        for batch_idx in tqdm(range(0, len(indices), args.batch_size)):
+            batch_indices = indices[batch_idx:batch_idx + args.batch_size]
             queries, query_ids, answer_ids, meta_infos = zip(
                 *[qa_dataset[idx] for idx in batch_indices]
             )
@@ -139,7 +142,9 @@ if __name__ == "__main__":
             for i, result in enumerate(results):
                 result["idx"], result["query_id"] = batch_indices[i], query_ids[i]
                 result["pred_rank"] = pred_ids[torch.argsort(pred[:,i], descending=True)[:args.save_topk]].tolist()
-                eval_csv = pd.concat([eval_csv, pd.DataFrame([result])], ignore_index=True)
+            eval_csv = pd.concat([eval_csv, pd.DataFrame(results)], ignore_index=True)
+            if args.save_pred:
+                eval_csv.to_csv(eval_csv_path, index=False)
     else:
         for idx in tqdm(indices):
             query, query_id, answer_ids, meta_info = qa_dataset[idx]
@@ -159,13 +164,9 @@ if __name__ == "__main__":
 
             if args.save_pred:
                 eval_csv.to_csv(eval_csv_path, index=False)
-            for metric in eval_metrics:
-                print(
-                    f"{metric}: {np.mean(eval_csv[eval_csv['idx'].isin(indices)][metric])}"
-                )
-    if args.save_pred:
-        eval_csv.to_csv(eval_csv_path, index=False)
-    final_metrics = (
-        eval_csv[eval_csv["idx"].isin(indices)][eval_metrics].mean().to_dict()
-    )
-    json.dump(final_metrics, open(final_eval_path, "w"), indent=4)
+            for metric, value in split_metrics(eval_csv, all_indices, eval_metrics).items():
+                print(f"{metric}: {value}")
+
+    final_metrics = split_metrics(eval_csv, all_indices, eval_metrics)
+    with open(final_eval_path, "w") as f:
+        json.dump(final_metrics, f, indent=4)
